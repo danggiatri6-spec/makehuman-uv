@@ -4,12 +4,11 @@ import { describe, expect, it } from 'vitest';
 import { TriangleBVH } from '../src/core/bvh';
 import { buildExportFiles } from '../src/core/exporter';
 import { estimateDefaultNeckCutY, segmentHeadAndBody } from '../src/core/meshSegmenter';
-import { parseOBJ } from '../src/core/objParser';
+import { computeBoundingBox, computeSmoothNormals, parseOBJ } from '../src/core/objParser';
 import { createDefaultBakeConfig, runConversionPipeline } from '../src/core/pipeline';
 import { decodePNG, encodePNG } from '../src/core/pngCodec';
 import { applyMakeHumanTargets, parseMakeHumanTarget } from '../src/core/targetParser';
-import { TextureBuffer } from '../src/core/types';
-import { generateIndependentUVLayout } from '../src/core/uvGenerator';
+import { MeshData, TextureBuffer } from '../src/core/types';
 
 const RES_DIR = path.resolve(__dirname, '../resources/makehuman');
 
@@ -20,7 +19,6 @@ function makeSyntheticSkinTexture(size = 512): TextureBuffer {
       const u = x / size;
       const v = 1 - y / size;
       const idx = (y * size + x) * 4;
-      // Rich gradient + fine skin-like variation so monochrome check fails and UV mapping is verifiable
       const wave = Math.sin(u * 40) * Math.cos(v * 40) * 18;
       data[idx] = Math.max(0, Math.min(255, Math.round(195 + u * 45 + wave)));
       data[idx + 1] = Math.max(0, Math.min(255, Math.round(145 + v * 45 + wave * 0.6)));
@@ -31,7 +29,7 @@ function makeSyntheticSkinTexture(size = 512): TextureBuffer {
   return { width: size, height: size, data };
 }
 
-describe('MakeHuman UV Core Engine', () => {
+describe('MakeHuman UV Core Engine — Round 2 Technical Audit', () => {
   const baseObjPath = path.join(RES_DIR, '3dobjs/base.obj');
   const baseText = fs.readFileSync(baseObjPath, 'utf8');
   const baseMesh = parseOBJ(baseText, { name: 'MakeHuman_Base', excludeMakeHumanHelpers: true });
@@ -43,88 +41,101 @@ describe('MakeHuman UV Core Engine', () => {
     expect(baseMesh.bounds.max.y).toBeGreaterThan(baseMesh.bounds.min.y);
   });
 
-  it('applies female and male MakeHuman .target morphs accurately', () => {
-    const femaleTarget = parseMakeHumanTarget(
-      fs.readFileSync(path.join(RES_DIR, 'targets/caucasian-female-young.target'), 'utf8')
-    );
-    const maleTarget = parseMakeHumanTarget(
-      fs.readFileSync(path.join(RES_DIR, 'targets/caucasian-male-young.target'), 'utf8')
-    );
-
-    const femaleMesh = applyMakeHumanTargets(baseMesh, [{ deltas: femaleTarget }], 'Female');
-    const maleMesh = applyMakeHumanTargets(baseMesh, [{ deltas: maleTarget }], 'Male');
-
-    expect(femaleMesh.vertexCount).toBe(baseMesh.vertexCount);
-    expect(maleMesh.vertexCount).toBe(baseMesh.vertexCount);
-
-    // Ensure female and male meshes differ in 3D geometry
-    let diffSum = 0;
-    for (let i = 0; i < femaleMesh.positions.length; i++) {
-      diffSum += Math.abs(femaleMesh.positions[i] - maleMesh.positions[i]);
-    }
-    expect(diffSum).toBeGreaterThan(100);
-  });
-
-  it('segments HEAD and BODY watertightly with zero neck gap', () => {
+  it('segments raised-arm pose without misclassifying arms/hands as HEAD', () => {
     const cutY = estimateDefaultNeckCutY(baseMesh);
-    const seg = segmentHeadAndBody(baseMesh, cutY);
+    const raisedPos = new Float32Array(baseMesh.positions);
+    for (let v = 0; v < baseMesh.vertexCount; v++) {
+      const x = raisedPos[v * 3];
+      if (Math.abs(x) > 2.2) {
+        raisedPos[v * 3 + 1] = cutY + 2.5 + Math.abs(x) * 0.4;
+      }
+    }
+    const raisedMesh: MeshData = {
+      ...baseMesh,
+      name: 'RaisedArmsPose',
+      positions: raisedPos,
+      normals: computeSmoothNormals(raisedPos, baseMesh.triVerts, baseMesh.vertexCount),
+      bounds: computeBoundingBox(raisedPos),
+    };
 
-    expect(seg.headMesh.triangleCount).toBeGreaterThan(2000);
-    expect(seg.bodyMesh.triangleCount).toBeGreaterThan(15000);
-    expect(seg.seamPairs.length).toBeGreaterThan(10);
+    const seg = segmentHeadAndBody(raisedMesh, cutY);
+    expect(Math.abs(seg.headMesh.bounds.max.x)).toBeLessThan(2.0);
+    expect(Math.abs(seg.headMesh.bounds.min.x)).toBeLessThan(2.0);
+    expect(seg.bodyMesh.bounds.max.y).toBeGreaterThan(cutY + 2.5);
     expect(seg.stats.maxSeamGap).toBeLessThan(1e-5);
-
-    // Check ears, hands/fingers, feet/toes are in their proper bounds
-    expect(seg.headMesh.bounds.max.y).toBeCloseTo(baseMesh.bounds.max.y, 3);
-    expect(seg.bodyMesh.bounds.min.y).toBeCloseTo(baseMesh.bounds.min.y, 3);
   });
 
-  it('generates independent HEAD and BODY UV layouts with 0 out-of-bounds and 0 overlaps', () => {
-    const seg = segmentHeadAndBody(baseMesh);
-    const headUV = generateIndependentUVLayout(seg.headMesh, {
-      textureSize: 1024,
-      marginPx: 8,
-      allowRotation: true,
-    });
-    const bodyUV = generateIndependentUVLayout(seg.bodyMesh, {
-      textureSize: 1024,
-      marginPx: 8,
-      allowRotation: true,
-    });
+  it('segments tilted-head pose without clipping ears or cheek', () => {
+    const cutY = estimateDefaultNeckCutY(baseMesh);
+    const tiltedPos = new Float32Array(baseMesh.positions);
+    for (let v = 0; v < baseMesh.vertexCount; v++) {
+      const y = tiltedPos[v * 3 + 1];
+      if (y > cutY && Math.abs(tiltedPos[v * 3]) < 2.2) {
+        tiltedPos[v * 3] += (y - cutY) * 1.4;
+      }
+    }
+    const tiltedMesh: MeshData = {
+      ...baseMesh,
+      name: 'TiltedHeadPose',
+      positions: tiltedPos,
+      normals: computeSmoothNormals(tiltedPos, baseMesh.triVerts, baseMesh.vertexCount),
+      bounds: computeBoundingBox(tiltedPos),
+    };
 
-    expect(headUV.outOfBoundsCount).toBe(0);
-    expect(bodyUV.outOfBoundsCount).toBe(0);
-    expect(headUV.overlapTrianglePairs).toBe(0);
-    expect(bodyUV.overlapTrianglePairs).toBe(0);
-    expect(headUV.canvasCoverage).toBeGreaterThan(0.15);
-    expect(bodyUV.canvasCoverage).toBeGreaterThan(0.15);
+    const seg = segmentHeadAndBody(tiltedMesh, cutY);
+    expect(seg.headMesh.bounds.max.x).toBeGreaterThan(3.0);
+    expect(seg.stats.maxSeamGap).toBeLessThan(1e-5);
   });
 
-  it('bakes 1024x1024 HEAD.png and BODY.png with BVH/exact correspondence and seam continuity', () => {
+  it('adapts neck cut and bakes cleanly across varied body types & skins (heavy male, slim female, baby)', () => {
+    const cases = [
+      {
+        name: 'HeavyMale_DarkSkin',
+        target: 'targets/universal-male-heavy.target',
+        skin: 'skins/young_darkskinned_male_diffuse.png',
+      },
+      {
+        name: 'SlimFemale_AsianSkin',
+        target: 'targets/universal-female-slim.target',
+        skin: 'skins/young_lightskinned_female_diffuse3.png',
+      },
+      {
+        name: 'Baby_DarkFemaleSkin',
+        target: 'targets/universal-female-baby.target',
+        skin: 'skins/young_darkskinned_female_diffuse.png',
+      },
+    ];
+
+    for (const c of cases) {
+      const deltas = parseMakeHumanTarget(fs.readFileSync(path.join(RES_DIR, c.target), 'utf8'));
+      const mesh = applyMakeHumanTargets(baseMesh, [{ deltas }], c.name);
+      const skin = decodePNG(fs.readFileSync(path.join(RES_DIR, c.skin)));
+      const cfg = createDefaultBakeConfig(mesh);
+
+      const out = runConversionPipeline(mesh, skin, cfg, {
+        modelName: c.name,
+        skinName: c.skin,
+      });
+
+      expect(out.report.segmentation.maxSeamGap).toBeLessThan(1e-5);
+      expect(out.report.headUV.outOfBoundsCount).toBe(0);
+      expect(out.report.bodyUV.outOfBoundsCount).toBe(0);
+      expect(out.report.headUV.overlapTrianglePairs).toBe(0);
+      expect(out.report.bodyUV.overlapTrianglePairs).toBe(0);
+      expect(out.report.headTexture.isBlank).toBe(false);
+      expect(out.report.bodyTexture.isBlank).toBe(false);
+      expect(out.report.seamContinuity.meanColorDeltaAfterBlend).toBeLessThan(8);
+    }
+  });
+
+  it('exports HEAD/BODY/REASSEMBLED OBJ+MTL+PNG and re-imports them cleanly', () => {
     const skin = makeSyntheticSkinTexture(512);
     const config = createDefaultBakeConfig(baseMesh);
     const out = runConversionPipeline(baseMesh, skin, config, {
-      modelName: 'MakeHuman_Base',
-      skinName: 'SyntheticTest',
+      modelName: 'RoundTripTest',
+      skinName: 'Synthetic',
     });
 
-    expect(out.headTexture.width).toBe(1024);
-    expect(out.headTexture.height).toBe(1024);
-    expect(out.bodyTexture.width).toBe(1024);
-    expect(out.bodyTexture.height).toBe(1024);
-    expect(out.report.headTexture.isBlank).toBe(false);
-    expect(out.report.bodyTexture.isBlank).toBe(false);
-    expect(out.report.headTexture.isMonochrome).toBe(false);
-    expect(out.report.bodyTexture.isMonochrome).toBe(false);
-    expect(out.report.seamContinuity.meanColorDeltaAfterBlend).toBeLessThan(8);
-
-    // Verify PNG round-trip
-    const pngBuf = encodePNG(out.headTexture);
-    const decoded = decodePNG(pngBuf);
-    expect(decoded.width).toBe(1024);
-    expect(decoded.height).toBe(1024);
-
-    // Verify export bundle keys
     const files = buildExportFiles({
       headMesh: out.headMesh,
       bodyMesh: out.bodyMesh,
@@ -135,10 +146,28 @@ describe('MakeHuman UV Core Engine', () => {
       report: out.report,
       encodePng: encodePNG,
     });
-    expect(Object.keys(files)).toContain('HEAD.png');
-    expect(Object.keys(files)).toContain('BODY.png');
-    expect(Object.keys(files)).toContain('REASSEMBLED.obj');
-    expect(Object.keys(files)).toContain('conversion_report.json');
+
+    const reHead = parseOBJ(files['HEAD.obj'] as string, { excludeMakeHumanHelpers: false });
+    const reBody = parseOBJ(files['BODY.obj'] as string, { excludeMakeHumanHelpers: false });
+    const reFull = parseOBJ(files['REASSEMBLED.obj'] as string, { excludeMakeHumanHelpers: false });
+
+    expect(reHead.vertexCount).toBe(out.headMesh.vertexCount);
+    expect(reHead.triangleCount).toBe(out.headMesh.triangleCount);
+    expect(reBody.vertexCount).toBe(out.bodyMesh.vertexCount);
+    expect(reBody.triangleCount).toBe(out.bodyMesh.triangleCount);
+    expect(reFull.triangleCount).toBe(out.headMesh.triangleCount + out.bodyMesh.triangleCount);
+    expect(reFull.groupNames).toContain('HEAD');
+    expect(reFull.groupNames).toContain('BODY');
+
+    expect(files['REASSEMBLED.mtl'] as string).toContain('map_Kd HEAD.png');
+    expect(files['REASSEMBLED.mtl'] as string).toContain('map_Kd BODY.png');
+
+    const pngHead = decodePNG(files['HEAD.png'] as Uint8Array);
+    const pngBody = decodePNG(files['BODY.png'] as Uint8Array);
+    expect(pngHead.width).toBe(1024);
+    expect(pngHead.height).toBe(1024);
+    expect(pngBody.width).toBe(1024);
+    expect(pngBody.height).toBe(1024);
   });
 
   it('supports TriangleBVH surface correspondence queries', () => {

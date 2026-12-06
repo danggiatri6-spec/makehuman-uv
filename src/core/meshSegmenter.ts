@@ -2,15 +2,55 @@ import { computeBoundingBox, computeSmoothNormals } from './objParser';
 import { MeshData, SeamVertexPair, SegmentationResult } from './types';
 
 /**
- * Compute default MakeHuman neck cut Y based on mesh height bounds.
- * In MakeHuman standard standing human, the mid-neck sits around ~83.5% of total height
- * (between chin ~85% and collar/clavicle ~80%).
+ * Anatomically adaptive neck cut Y estimation.
+ * Scans horizontal slices between 72% and 88% of mesh height within the central torso/head
+ * column and locates the narrowest neck constriction (works across adult, heavy, slim, and baby proportions).
  */
 export function estimateDefaultNeckCutY(mesh: MeshData): number {
   const minY = mesh.bounds.min.y;
   const maxY = mesh.bounds.max.y;
   const height = maxY - minY;
-  return minY + height * 0.835;
+  if (height <= 1e-5 || mesh.vertexCount === 0) return minY + height * 0.835;
+
+  const pos = mesh.positions;
+  const bodyCenterX = (mesh.bounds.min.x + mesh.bounds.max.x) * 0.5;
+  const centralBandX = height * 0.22;
+
+  const scanMin = minY + height * 0.72;
+  const scanMax = minY + height * 0.88;
+  const numBins = 32;
+  const binStep = (scanMax - scanMin) / numBins;
+
+  let bestY = minY + height * 0.835;
+  let bestWidth = Infinity;
+
+  for (let b = 0; b < numBins; b++) {
+    const yLo = scanMin + b * binStep;
+    const yHi = yLo + binStep * 1.5;
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let count = 0;
+
+    for (let v = 0; v < mesh.vertexCount; v++) {
+      const x = pos[v * 3];
+      const y = pos[v * 3 + 1];
+      if (y >= yLo && y <= yHi && Math.abs(x - bodyCenterX) <= centralBandX) {
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        count++;
+      }
+    }
+
+    if (count >= 12) {
+      const spanX = maxX - minX;
+      if (spanX < bestWidth) {
+        bestWidth = spanX;
+        bestY = (yLo + yHi) * 0.5;
+      }
+    }
+  }
+
+  return bestY;
 }
 
 interface PartBuilder {
@@ -94,28 +134,64 @@ export function segmentHeadAndBody(
   const tv = fullMesh.triVerts;
   const tuv = fullMesh.triUvs;
 
-  // Determine center X of the head (vertices near top 15% of mesh)
-  const topThreshold = fullMesh.bounds.min.y + (fullMesh.bounds.max.y - fullMesh.bounds.min.y) * 0.85;
-  let headSumX = 0;
-  let headCount = 0;
+  // Topological connected-component classification for vertices with y >= cutY.
+  // This ensures tilted/turned heads & wide ears are never clipped by an X-box,
+  // while raised arms/hands above cutY (disconnected from the head) stay on BODY.
+  const aboveCut = new Uint8Array(fullMesh.vertexCount);
   for (let v = 0; v < fullMesh.vertexCount; v++) {
-    if (pos[v * 3 + 1] >= topThreshold) {
-      headSumX += pos[v * 3];
-      headCount++;
+    if (pos[v * 3 + 1] >= cutY) {
+      aboveCut[v] = 1;
     }
   }
-  const headCenterX = headCount > 0 ? headSumX / headCount : 0;
-  const meshHeight = Math.max(1e-5, fullMesh.bounds.max.y - fullMesh.bounds.min.y);
-  // Generous horizontal radius around head/neck so ears & hairlines are included,
-  // while raised hands/elbows far to the side stay on BODY.
-  const headRadiusX = meshHeight * 0.18;
 
-  // Classify vertices: >= cutY and within head/neck X-corridor
-  const isHeadVert = new Uint8Array(fullMesh.vertexCount);
+  // Build vertex adjacency only among vertices above cutY
+  const adj: number[][] = Array.from({ length: fullMesh.vertexCount }, () => []);
+  for (let t = 0; t < fullMesh.triangleCount; t++) {
+    const a = tv[t * 3];
+    const b = tv[t * 3 + 1];
+    const c = tv[t * 3 + 2];
+    if (aboveCut[a] && aboveCut[b]) {
+      adj[a].push(b);
+      adj[b].push(a);
+    }
+    if (aboveCut[b] && aboveCut[c]) {
+      adj[b].push(c);
+      adj[c].push(b);
+    }
+    if (aboveCut[c] && aboveCut[a]) {
+      adj[c].push(a);
+      adj[a].push(c);
+    }
+  }
+
+  const visited = new Uint8Array(fullMesh.vertexCount);
+  const components: number[][] = [];
   for (let v = 0; v < fullMesh.vertexCount; v++) {
-    const x = pos[v * 3];
-    const y = pos[v * 3 + 1];
-    if (y >= cutY && Math.abs(x - headCenterX) <= headRadiusX) {
+    if (!aboveCut[v] || visited[v]) continue;
+    const comp: number[] = [];
+    const queue: number[] = [v];
+    visited[v] = 1;
+    let headIdx = 0;
+    while (headIdx < queue.length) {
+      const cur = queue[headIdx++];
+      comp.push(cur);
+      const neighbors = adj[cur];
+      for (let i = 0; i < neighbors.length; i++) {
+        const nb = neighbors[i];
+        if (!visited[nb]) {
+          visited[nb] = 1;
+          queue.push(nb);
+        }
+      }
+    }
+    components.push(comp);
+  }
+
+  // Pick the head component (largest connected component above cutY)
+  const isHeadVert = new Uint8Array(fullMesh.vertexCount);
+  if (components.length > 0) {
+    components.sort((a, b) => b.length - a.length);
+    for (const v of components[0]) {
       isHeadVert[v] = 1;
     }
   }

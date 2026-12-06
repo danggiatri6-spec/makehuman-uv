@@ -55,36 +55,40 @@ function createWindow(): void {
         `);
       };
 
-      await wait(3500);
+      await wait(3200);
+      await clickBtn('Original');
+      await clickBtn('Original UV');
       await clickBtn('Front');
       await wait(600);
-      await snap('01_female_front.png');
+      await snap('01_original_model.png');
 
+      await clickBtn('HEAD Only');
+      await clickBtn('HEAD UV');
+      await clickBtn('Face');
+      await wait(600);
+      await snap('02_head_segmented_uv.png');
+
+      await clickBtn('BODY Only');
+      await clickBtn('BODY UV');
+      await clickBtn('Front');
+      await wait(600);
+      await snap('03_body_segmented_uv.png');
+
+      await clickBtn('HEAD + BODY');
+      await clickBtn('HEAD.png');
+      await clickBtn('Front');
+      await wait(600);
+      await snap('04_reassembled_head_tex.png');
+
+      await clickBtn('BODY.png');
       await clickBtn('Back');
       await wait(600);
-      await snap('02_female_back.png');
+      await snap('05_reassembled_body_tex.png');
 
-      await clickBtn('Face');
-      await wait(600);
-      await snap('03_female_face.png');
-
+      await clickBtn('Seam Ring');
       await clickBtn('Neck Seam');
       await wait(600);
-      await snap('04_female_neck_seam.png');
-
-      await clickBtn('MakeHuman Official Male');
-      await wait(3500);
-      await clickBtn('Front');
-      await wait(600);
-      await snap('05_male_front.png');
-
-      await clickBtn('Face');
-      await wait(600);
-      await snap('06_male_face.png');
-
-      await clickBtn('Neck Seam');
-      await wait(600);
-      await snap('07_male_neck_seam.png');
+      await snap('06_seam_ring_neck.png');
 
       fs.writeFileSync(
         path.join(outDir, 'console_errors.json'),
