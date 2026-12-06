@@ -9,6 +9,11 @@ export interface BuiltinResources {
 contextBridge.exposeInMainWorld('mhApi', {
   getBuiltinResources: (): Promise<BuiltinResources> =>
     ipcRenderer.invoke('mh:get-builtin-resources'),
+  getSystemHardware: (): Promise<{
+    freeSystemMemoryMB: number;
+    totalSystemMemoryMB: number;
+    estimatedVramMB: number;
+  }> => ipcRenderer.invoke('mh:get-system-hardware'),
   loadBuiltinModel: (modelId: string): Promise<{ baseObj: string; targetText: string | null }> =>
     ipcRenderer.invoke('mh:load-builtin-model', modelId),
   loadBuiltinSkin: (

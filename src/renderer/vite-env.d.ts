@@ -9,6 +9,11 @@ interface BuiltinResources {
 interface Window {
   mhApi?: {
     getBuiltinResources: () => Promise<BuiltinResources>;
+    getSystemHardware: () => Promise<{
+      freeSystemMemoryMB: number;
+      totalSystemMemoryMB: number;
+      estimatedVramMB: number;
+    }>;
     loadBuiltinModel: (modelId: string) => Promise<{ baseObj: string; targetText: string | null }>;
     loadBuiltinSkin: (
       fileName: string

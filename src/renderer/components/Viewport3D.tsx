@@ -7,6 +7,11 @@ export type ViewMode = 'reassembled' | 'head' | 'body' | 'original';
 export type DisplayMode = 'textured' | 'wireframe' | 'normals' | 'seam';
 export type CameraPreset = 'front' | 'back' | 'left' | 'right' | 'face' | 'neck' | 'hands' | 'feet';
 
+export interface WebGLCapability {
+  maxTextureSize: number;
+  gpuRenderer: string;
+}
+
 interface Viewport3DProps {
   originalMesh: MeshData | null;
   originalTexture: TextureBuffer | null;
@@ -19,6 +24,7 @@ interface Viewport3DProps {
   viewMode: ViewMode;
   displayMode: DisplayMode;
   cameraPresetTrigger: { preset: CameraPreset; seq: number } | null;
+  onWebGLCapability?: (cap: WebGLCapability) => void;
 }
 
 function meshDataToGeometry(mesh: MeshData): THREE.BufferGeometry {
@@ -70,6 +76,23 @@ function textureBufferToThree(tex: TextureBuffer): THREE.DataTexture {
   return dataTex;
 }
 
+function swapMaterialTexture(
+  meshObj: THREE.Mesh | null,
+  tex: TextureBuffer | null
+): void {
+  if (!meshObj) return;
+  const mat = meshObj.material;
+  if (!(mat instanceof THREE.MeshStandardMaterial)) return;
+  const oldMap = mat.map;
+  const newMap = tex ? textureBufferToThree(tex) : null;
+  mat.map = newMap;
+  mat.color.setHex(newMap ? 0xffffff : 0xd4a58a);
+  mat.needsUpdate = true;
+  if (oldMap) {
+    oldMap.dispose();
+  }
+}
+
 export const Viewport3D: React.FC<Viewport3DProps> = ({
   originalMesh,
   originalTexture,
@@ -82,12 +105,31 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
   viewMode,
   displayMode,
   cameraPresetTrigger,
+  onWebGLCapability,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const sceneRef = useRef<THREE.Scene | null>(null);
   const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
   const controlsRef = useRef<OrbitControls | null>(null);
   const modelGroupRef = useRef<THREE.Group | null>(null);
+
+  const partRefs = useRef<{
+    orig: THREE.Mesh | null;
+    head: THREE.Mesh | null;
+    body: THREE.Mesh | null;
+  }>({ orig: null, head: null, body: null });
+
+  const latestTexturesRef = useRef<{
+    orig: TextureBuffer | null;
+    head: TextureBuffer | null;
+    body: TextureBuffer | null;
+  }>({ orig: null, head: null, body: null });
+
+  latestTexturesRef.current = {
+    orig: originalTexture,
+    head: headTexture,
+    body: bodyTexture,
+  };
 
   useEffect(() => {
     const container = containerRef.current;
@@ -110,12 +152,20 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     container.appendChild(renderer.domElement);
 
+    // Probe WebGL capabilities for automatic 1024/2048 adaptation
+    const gl = renderer.getContext();
+    const maxTextureSize = gl.getParameter(gl.MAX_TEXTURE_SIZE) as number;
+    const dbg = gl.getExtension('WEBGL_debug_renderer_info');
+    const gpuRenderer = dbg
+      ? String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) || 'WebGL GPU')
+      : 'WebGL GPU';
+    onWebGLCapability?.({ maxTextureSize, gpuRenderer });
+
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = true;
     controls.dampingFactor = 0.08;
     controls.target.set(0, 0, 0);
 
-    // Studio 3-point lighting
     const hemi = new THREE.HemisphereLight(0xf8fafc, 0x1e293b, 1.15);
     scene.add(hemi);
 
@@ -170,14 +220,14 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
         container.removeChild(renderer.domElement);
       }
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Rebuild meshes when data or view/display modes change
+  // Geometry & Material lifecycle (does NOT re-run when only texture resolution switches!)
   useEffect(() => {
     const group = modelGroupRef.current;
     if (!group) return;
 
-    // Dispose old objects
     while (group.children.length > 0) {
       const child = group.children[0];
       group.remove(child);
@@ -185,12 +235,18 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
         child.geometry.dispose();
         const mat = child.material;
         if (Array.isArray(mat)) {
-          mat.forEach((m) => m.dispose());
+          mat.forEach((m) => {
+            if (m instanceof THREE.MeshStandardMaterial && m.map) m.map.dispose();
+            m.dispose();
+          });
         } else if (mat) {
+          if (mat instanceof THREE.MeshStandardMaterial && mat.map) mat.map.dispose();
           mat.dispose();
         }
       }
     }
+
+    partRefs.current = { orig: null, head: null, body: null };
 
     const createMaterial = (tex: TextureBuffer | null, tint = 0xffffff): THREE.Material => {
       if (displayMode === 'normals') {
@@ -208,26 +264,31 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
       });
     };
 
-    const addPart = (mesh: MeshData | null, tex: TextureBuffer | null, tint: number) => {
-      if (!mesh) return;
+    const addPart = (
+      mesh: MeshData | null,
+      tex: TextureBuffer | null,
+      tint: number
+    ): THREE.Mesh | null => {
+      if (!mesh) return null;
       const geom = meshDataToGeometry(mesh);
       const mat = createMaterial(tex, tint);
       const m = new THREE.Mesh(geom, mat);
       group.add(m);
+      return m;
     };
 
+    const tex = latestTexturesRef.current;
     if (viewMode === 'original') {
-      addPart(originalMesh, originalTexture, 0x38bdf8);
+      partRefs.current.orig = addPart(originalMesh, tex.orig, 0x38bdf8);
     } else if (viewMode === 'head') {
-      addPart(headMesh, headTexture, 0x38bdf8);
+      partRefs.current.head = addPart(headMesh, tex.head, 0x38bdf8);
     } else if (viewMode === 'body') {
-      addPart(bodyMesh, bodyTexture, 0x34d399);
+      partRefs.current.body = addPart(bodyMesh, tex.body, 0x34d399);
     } else {
-      addPart(headMesh, headTexture, 0x38bdf8);
-      addPart(bodyMesh, bodyTexture, 0x34d399);
+      partRefs.current.head = addPart(headMesh, tex.head, 0x38bdf8);
+      partRefs.current.body = addPart(bodyMesh, tex.body, 0x34d399);
     }
 
-    // Seam highlight overlay
     if (displayMode === 'seam' && seamPairs.length > 0) {
       const pts = new Float32Array(seamPairs.length * 3);
       for (let i = 0; i < seamPairs.length; i++) {
@@ -241,7 +302,6 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
       group.add(new THREE.Points(pGeom, pMat));
     }
 
-    // Subtle cut plane ring when in seam mode
     if (displayMode === 'seam') {
       const ringPts: number[] = [];
       const r = 2.0;
@@ -254,20 +314,16 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
       const rMat = new THREE.LineBasicMaterial({ color: 0xf59e0b });
       group.add(new THREE.Line(rGeom, rMat));
     }
-  }, [
-    originalMesh,
-    originalTexture,
-    headMesh,
-    bodyMesh,
-    headTexture,
-    bodyTexture,
-    seamPairs,
-    neckCutY,
-    viewMode,
-    displayMode,
-  ]);
+  }, [originalMesh, headMesh, bodyMesh, seamPairs, neckCutY, viewMode, displayMode]);
 
-  // Camera presets
+  // Zero-flicker dynamic texture swap (only replaces DataTexture & disposes old VRAM texture)
+  useEffect(() => {
+    if (displayMode === 'normals' || displayMode === 'wireframe') return;
+    swapMaterialTexture(partRefs.current.orig, originalTexture);
+    swapMaterialTexture(partRefs.current.head, headTexture);
+    swapMaterialTexture(partRefs.current.body, bodyTexture);
+  }, [originalTexture, headTexture, bodyTexture, displayMode]);
+
   useEffect(() => {
     if (!cameraPresetTrigger || !cameraRef.current || !controlsRef.current) return;
     const cam = cameraRef.current;

@@ -105,13 +105,59 @@ export interface TextureBuffer {
   data: Uint8ClampedArray;
 }
 
+export type SkinResolution = 1024 | 2048;
+export type ResolutionMode = 'auto' | 'performance' | 'quality';
+
+export interface DeviceCapabilityProfile {
+  /** Free system RAM in MB */
+  freeSystemMemoryMB: number;
+  /** Total system RAM in MB */
+  totalSystemMemoryMB: number;
+  /** Estimated GPU VRAM in MB (from Electron GPUInfo or WebGL heuristic) */
+  estimatedVramMB: number;
+  /** WebGL MAX_TEXTURE_SIZE */
+  maxTextureSize: number;
+  /** GPU renderer string (informational only; not sole decision factor) */
+  gpuRenderer: string;
+  /** Active 3D scene triangle count */
+  sceneTriangleCount: number;
+  /** Recommended resolution under 'auto' mode */
+  recommendedResolution: SkinResolution;
+  /** Human-readable rationale for the auto decision */
+  rationale: string;
+}
+
+export interface SkinResolutionEntry {
+  resolution: SkinResolution;
+  headFile: string;
+  bodyFile: string;
+  width: number;
+  height: number;
+  format: 'PNG-RGBA8';
+}
+
+export interface SkinManifest {
+  skinName: string;
+  uvVersion: string;
+  supportedResolutions: SkinResolution[];
+  masterSource: {
+    name: string;
+    width: number;
+    height: number;
+    isTrueHDMaster: boolean;
+  };
+  textures: Partial<Record<SkinResolution, SkinResolutionEntry>>;
+}
+
 export interface BakeConfig {
-  outputSize: number; // 1024
+  outputSize: number; // Canonical UV reference size (1024)
+  /** Preferred resolution mode: auto, performance (1024), quality (2048) */
+  resolutionMode: ResolutionMode;
   /** World-space Y coordinate for the head/body neck split */
   neckCutY: number;
-  /** Margin between packed UV islands in pixels */
+  /** Margin between packed UV islands in canonical 1024px units */
   islandMarginPx: number;
-  /** Edge dilation padding in pixels */
+  /** Edge dilation padding in canonical 1024px units */
   edgePaddingPx: number;
   /** Supersampling factor (1 or 2) */
   supersample: 1 | 2;

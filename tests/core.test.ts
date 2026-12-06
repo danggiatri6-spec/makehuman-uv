@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { TriangleBVH } from '../src/core/bvh';
+import { evaluateDeviceCapability, resolveEffectiveResolution } from '../src/core/deviceProfiler';
 import { buildExportFiles } from '../src/core/exporter';
 import { estimateDefaultNeckCutY, segmentHeadAndBody } from '../src/core/meshSegmenter';
 import { computeBoundingBox, computeSmoothNormals, parseOBJ } from '../src/core/objParser';
@@ -179,5 +180,68 @@ describe('MakeHuman UV Core Engine — Round 2 Technical Audit', () => {
     );
     expect(hit.distSq).toBeLessThan(1e-6);
     expect(hit.b0 + hit.b1 + hit.b2).toBeCloseTo(1, 5);
+  });
+
+  it('generates unified-UV 2048 & 1024 from HD master, and refuses to upscale 1024 source to fake 2048', () => {
+    const hdSkin = decodePNG(
+      fs.readFileSync(path.join(RES_DIR, 'skins/young_lightskinned_female_diffuse.png'))
+    );
+    const cfg = createDefaultBakeConfig(baseMesh);
+    const hdOut = runConversionPipeline(baseMesh, hdSkin, cfg, {
+      modelName: 'DualRes_HD',
+      skinName: 'young_lightskinned_female_diffuse.png',
+    });
+
+    expect(hdOut.skinManifest.supportedResolutions).toEqual([1024, 2048]);
+    expect(hdOut.skinManifest.masterSource.isTrueHDMaster).toBe(true);
+    expect(hdOut.texturesByResolution[2048]?.head.width).toBe(2048);
+    expect(hdOut.texturesByResolution[2048]?.body.width).toBe(2048);
+    expect(hdOut.texturesByResolution[1024]?.head.width).toBe(1024);
+    expect(hdOut.texturesByResolution[1024]?.body.width).toBe(1024);
+
+    // Non-HD source (512x512) must NOT be upscaled to 2048
+    const sdSkin = makeSyntheticSkinTexture(512);
+    const sdOut = runConversionPipeline(baseMesh, sdSkin, cfg, {
+      modelName: 'DualRes_SD',
+      skinName: 'Synthetic512',
+    });
+    expect(sdOut.skinManifest.supportedResolutions).toEqual([1024]);
+    expect(sdOut.skinManifest.masterSource.isTrueHDMaster).toBe(false);
+    expect(sdOut.texturesByResolution[2048]).toBeUndefined();
+  });
+
+  it('evaluates device capability and resolves auto/performance/quality modes accurately', () => {
+    const highEnd = evaluateDeviceCapability({
+      freeSystemMemoryMB: 6144,
+      totalSystemMemoryMB: 16384,
+      estimatedVramMB: 4096,
+      maxTextureSize: 8192,
+      gpuRenderer: 'Generic GPU',
+      sceneTriangleCount: 26756,
+    });
+    expect(highEnd.recommendedResolution).toBe(2048);
+    expect(resolveEffectiveResolution('auto', highEnd, [1024, 2048])).toBe(2048);
+    expect(resolveEffectiveResolution('performance', highEnd, [1024, 2048])).toBe(1024);
+    expect(resolveEffectiveResolution('quality', highEnd, [1024])).toBe(1024);
+
+    const lowVram = evaluateDeviceCapability({
+      freeSystemMemoryMB: 4096,
+      totalSystemMemoryMB: 8192,
+      estimatedVramMB: 1024,
+      maxTextureSize: 4096,
+      gpuRenderer: 'Generic GPU',
+      sceneTriangleCount: 26756,
+    });
+    expect(lowVram.recommendedResolution).toBe(1024);
+
+    const highLoad = evaluateDeviceCapability({
+      freeSystemMemoryMB: 4096,
+      totalSystemMemoryMB: 8192,
+      estimatedVramMB: 2048,
+      maxTextureSize: 4096,
+      gpuRenderer: 'Generic GPU',
+      sceneTriangleCount: 300000,
+    });
+    expect(highLoad.recommendedResolution).toBe(1024);
   });
 });

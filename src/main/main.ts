@@ -1,5 +1,6 @@
 import { app, BrowserWindow, dialog, ipcMain } from 'electron';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 
 let mainWindow: BrowserWindow | null = null;
@@ -56,40 +57,20 @@ function createWindow(): void {
         `);
       };
 
-      await wait(3200);
-      await clickBtn('Original');
-      await clickBtn('Original UV');
-      await clickBtn('Front');
-      await wait(600);
-      await snap('01_original_model.png');
-
-      await clickBtn('HEAD Only');
-      await clickBtn('HEAD UV');
-      await clickBtn('Face');
-      await wait(600);
-      await snap('02_head_segmented_uv.png');
-
-      await clickBtn('BODY Only');
-      await clickBtn('BODY UV');
-      await clickBtn('Front');
-      await wait(600);
-      await snap('03_body_segmented_uv.png');
-
+      await wait(4500);
       await clickBtn('HEAD + BODY');
-      await clickBtn('HEAD.png');
-      await clickBtn('Front');
-      await wait(600);
-      await snap('04_reassembled_head_tex.png');
+      await clickBtn('Face');
+      await clickBtn('1024 Perf');
+      await wait(500);
+      await snap('01_dualres_1024_face.png');
 
-      await clickBtn('BODY.png');
-      await clickBtn('Back');
-      await wait(600);
-      await snap('05_reassembled_body_tex.png');
+      await clickBtn('2048 HD');
+      await wait(500);
+      await snap('02_dualres_2048_face.png');
 
-      await clickBtn('Seam Ring');
       await clickBtn('Neck Seam');
-      await wait(600);
-      await snap('06_seam_ring_neck.png');
+      await wait(500);
+      await snap('03_dualres_2048_neck.png');
 
       fs.writeFileSync(
         path.join(outDir, 'console_errors.json'),
@@ -110,6 +91,40 @@ app.whenReady().then(() => {
 
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') app.quit();
+});
+
+ipcMain.handle('mh:get-system-hardware', async () => {
+  const freeSystemMemoryMB = Math.round(os.freemem() / (1024 * 1024));
+  const totalSystemMemoryMB = Math.round(os.totalmem() / (1024 * 1024));
+  let estimatedVramMB = 0;
+
+  try {
+    const gpuInfo = (await app.getGPUInfo('basic')) as {
+      auxAttributes?: { glRenderer?: string };
+      gpuDevice?: Array<{ videoMemory?: number }>;
+    };
+    const dev = gpuInfo?.gpuDevice?.[0];
+    if (dev && typeof dev.videoMemory === 'number' && dev.videoMemory > 0) {
+      // Electron reports videoMemory in bytes or MB depending on platform; normalize if > 100000
+      estimatedVramMB =
+        dev.videoMemory > 1_000_000
+          ? Math.round(dev.videoMemory / (1024 * 1024))
+          : Math.round(dev.videoMemory);
+    }
+  } catch {
+    // Fallback to system memory heuristic if GPUInfo unavailable
+  }
+
+  if (estimatedVramMB <= 0) {
+    // Conservative fallback based on total system RAM (shared/dedicated estimate)
+    estimatedVramMB = Math.min(4096, Math.round(totalSystemMemoryMB * 0.25));
+  }
+
+  return {
+    freeSystemMemoryMB,
+    totalSystemMemoryMB,
+    estimatedVramMB,
+  };
 });
 
 ipcMain.handle('mh:get-builtin-resources', async () => {
@@ -229,6 +244,7 @@ ipcMain.handle(
     const outDir = res.filePaths[0];
     for (const f of files) {
       const target = path.join(outDir, f.name);
+      fs.mkdirSync(path.dirname(target), { recursive: true });
       if (f.isBinary) {
         fs.writeFileSync(target, Buffer.from(f.data as Uint8Array));
       } else {

@@ -42,6 +42,8 @@ function runCase(
     bodyMesh: out.bodyMesh,
     headTexture: out.headTexture,
     bodyTexture: out.bodyTexture,
+    texturesByResolution: out.texturesByResolution,
+    skinManifest: out.skinManifest,
     headUV: out.headUV,
     bodyUV: out.bodyUV,
     report: out.report,
@@ -50,6 +52,7 @@ function runCase(
 
   for (const [name, content] of Object.entries(files)) {
     const p = path.join(outDir, name);
+    fs.mkdirSync(path.dirname(p), { recursive: true });
     if (typeof content === 'string') {
       fs.writeFileSync(p, content, 'utf8');
     } else {

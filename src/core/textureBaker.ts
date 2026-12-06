@@ -332,6 +332,47 @@ export function bakePartTexture(
 }
 
 /**
+ * Downsample a 2048x2048 RGBA TextureBuffer to 1024x1024 using premultiplied-alpha
+ * 2x2 area averaging so UV island edges never bleed dark transparent pixels.
+ */
+export function downsampleTexture2x(src: TextureBuffer): TextureBuffer {
+  const dstW = Math.max(1, Math.floor(src.width / 2));
+  const dstH = Math.max(1, Math.floor(src.height / 2));
+  const dst = new Uint8ClampedArray(dstW * dstH * 4);
+  const s = src.data;
+  const sw = src.width;
+
+  for (let y = 0; y < dstH; y++) {
+    const sy = y * 2;
+    for (let x = 0; x < dstW; x++) {
+      const sx = x * 2;
+      const i00 = (sy * sw + sx) * 4;
+      const i10 = (sy * sw + sx + 1) * 4;
+      const i01 = ((sy + 1) * sw + sx) * 4;
+      const i11 = ((sy + 1) * sw + sx + 1) * 4;
+
+      const a00 = s[i00 + 3], a10 = s[i10 + 3], a01 = s[i01 + 3], a11 = s[i11 + 3];
+      const aSum = a00 + a10 + a01 + a11;
+      const dIdx = (y * dstW + x) * 4;
+
+      if (aSum === 0) {
+        dst[dIdx] = 0;
+        dst[dIdx + 1] = 0;
+        dst[dIdx + 2] = 0;
+        dst[dIdx + 3] = 0;
+      } else {
+        dst[dIdx] = Math.round((s[i00] * a00 + s[i10] * a10 + s[i01] * a01 + s[i11] * a11) / aSum);
+        dst[dIdx + 1] = Math.round((s[i00 + 1] * a00 + s[i10 + 1] * a10 + s[i01 + 1] * a01 + s[i11 + 1] * a11) / aSum);
+        dst[dIdx + 2] = Math.round((s[i00 + 2] * a00 + s[i10 + 2] * a10 + s[i01 + 2] * a01 + s[i11 + 2] * a11) / aSum);
+        dst[dIdx + 3] = Math.round(aSum / 4);
+      }
+    }
+  }
+
+  return { width: dstW, height: dstH, data: dst };
+}
+
+/**
  * Measure and harmonize colors across the HEAD-BODY neck seam so there is no visible seam line.
  */
 export function harmonizeNeckSeam(

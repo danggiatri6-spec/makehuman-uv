@@ -1,12 +1,26 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { evaluateDeviceCapability, resolveEffectiveResolution } from '../core/deviceProfiler';
 import { buildExportFiles } from '../core/exporter';
 import { estimateDefaultNeckCutY } from '../core/meshSegmenter';
 import { parseOBJ } from '../core/objParser';
 import { createDefaultBakeConfig, PipelineOutput, runConversionPipeline } from '../core/pipeline';
 import { applyMakeHumanTargets, parseMakeHumanTarget } from '../core/targetParser';
-import { BakeConfig, MeshData, TextureBuffer } from '../core/types';
+import {
+  BakeConfig,
+  DeviceCapabilityProfile,
+  MeshData,
+  ResolutionMode,
+  SkinResolution,
+  TextureBuffer,
+} from '../core/types';
 import { InspectorTab, UVTexturePanel } from './components/UVTexturePanel';
-import { CameraPreset, DisplayMode, ViewMode, Viewport3D } from './components/Viewport3D';
+import {
+  CameraPreset,
+  DisplayMode,
+  ViewMode,
+  Viewport3D,
+  WebGLCapability,
+} from './components/Viewport3D';
 
 interface LogEntry {
   time: string;
@@ -80,6 +94,47 @@ export const App: React.FC = () => {
   });
   const [isBaking, setIsBaking] = useState<boolean>(false);
   const [logs, setLogs] = useState<LogEntry[]>([]);
+
+  const [sysHw, setSysHw] = useState<{
+    freeSystemMemoryMB: number;
+    totalSystemMemoryMB: number;
+    estimatedVramMB: number;
+  }>({ freeSystemMemoryMB: 4096, totalSystemMemoryMB: 8192, estimatedVramMB: 2048 });
+  const [webglCap, setWebglCap] = useState<WebGLCapability>({
+    maxTextureSize: 4096,
+    gpuRenderer: 'WebGL GPU',
+  });
+
+  const deviceProfile: DeviceCapabilityProfile = useMemo(() => {
+    const sceneTriangleCount =
+      (inputMesh?.triangleCount ?? 0) +
+      (pipelineOut?.headMesh.triangleCount ?? 0) +
+      (pipelineOut?.bodyMesh.triangleCount ?? 0);
+    return evaluateDeviceCapability({
+      ...sysHw,
+      ...webglCap,
+      sceneTriangleCount,
+    });
+  }, [sysHw, webglCap, inputMesh, pipelineOut]);
+
+  const effectiveResolution: SkinResolution = useMemo(() => {
+    const supported = pipelineOut?.skinManifest.supportedResolutions ?? [1024];
+    return resolveEffectiveResolution(config.resolutionMode, deviceProfile, supported);
+  }, [config.resolutionMode, deviceProfile, pipelineOut]);
+
+  const activeHeadTexture = useMemo(() => {
+    if (!pipelineOut) return null;
+    return (
+      pipelineOut.texturesByResolution[effectiveResolution]?.head ?? pipelineOut.headTexture
+    );
+  }, [pipelineOut, effectiveResolution]);
+
+  const activeBodyTexture = useMemo(() => {
+    if (!pipelineOut) return null;
+    return (
+      pipelineOut.texturesByResolution[effectiveResolution]?.body ?? pipelineOut.bodyTexture
+    );
+  }, [pipelineOut, effectiveResolution]);
 
   const addLog = useCallback((level: LogEntry['level'], text: string) => {
     const time = new Date().toLocaleTimeString('en-GB', { hour12: false });
@@ -192,12 +247,19 @@ export const App: React.FC = () => {
     [addLog, config, executeBake, inputMesh, modelName]
   );
 
-  // Initial startup load
+  // Initial startup load & hardware probe
   useEffect(() => {
     if (!window.mhApi) {
       addLog('warn', 'Running outside Electron preload — use Electron window for full file I/O.');
       return;
     }
+    window.mhApi.getSystemHardware().then((hw) => {
+      setSysHw(hw);
+      addLog(
+        'info',
+        `Hardware probed: Free RAM ${hw.freeSystemMemoryMB} MB / ${hw.totalSystemMemoryMB} MB, Est. VRAM ${hw.estimatedVramMB} MB`
+      );
+    });
     window.mhApi.getBuiltinResources().then((res) => {
       setModels(res.models);
       setSkins(res.skins);
@@ -240,27 +302,34 @@ export const App: React.FC = () => {
   };
 
   const handleExportAll = async () => {
-    if (!window.mhApi || !pipelineOut) return;
+    if (!window.mhApi || !pipelineOut || !activeHeadTexture || !activeBodyTexture) return;
     try {
-      addLog('info', 'Preparing export bundle (HEAD.png, BODY.png, OBJs, UVs, Report)...');
-      const headPng = await encodeTextureBufferToPngBytes(pipelineOut.headTexture);
-      const bodyPng = await encodeTextureBufferToPngBytes(pipelineOut.bodyTexture);
-      let firstPng = true;
+      addLog('info', 'Preparing dual-resolution export bundle (1024/2048, OBJs, UVs, Manifest)...');
+      const pngCache = new Map<TextureBuffer, Uint8Array>();
+      const encodeCached = async (tex: TextureBuffer) => {
+        const bytes = await encodeTextureBufferToPngBytes(tex);
+        pngCache.set(tex, bytes);
+      };
+
+      await encodeCached(activeHeadTexture);
+      await encodeCached(activeBodyTexture);
+      for (const pair of Object.values(pipelineOut.texturesByResolution)) {
+        if (!pair) continue;
+        if (!pngCache.has(pair.head)) await encodeCached(pair.head);
+        if (!pngCache.has(pair.body)) await encodeCached(pair.body);
+      }
+
       const bundle = buildExportFiles({
         headMesh: pipelineOut.headMesh,
         bodyMesh: pipelineOut.bodyMesh,
-        headTexture: pipelineOut.headTexture,
-        bodyTexture: pipelineOut.bodyTexture,
+        headTexture: activeHeadTexture,
+        bodyTexture: activeBodyTexture,
+        texturesByResolution: pipelineOut.texturesByResolution,
+        skinManifest: pipelineOut.skinManifest,
         headUV: pipelineOut.headUV,
         bodyUV: pipelineOut.bodyUV,
         report: pipelineOut.report,
-        encodePng: () => {
-          if (firstPng) {
-            firstPng = false;
-            return headPng;
-          }
-          return bodyPng;
-        },
+        encodePng: (tex) => pngCache.get(tex) ?? new Uint8Array(0),
       });
 
       const payload = Object.entries(bundle).map(([name, val]) => ({
@@ -326,10 +395,43 @@ export const App: React.FC = () => {
       <header className="topbar">
         <div className="topbar-title">
           <span>MakeHuman UV Studio</span>
-          <span className="badge">Dual-UV 1024×1024</span>
-          <span className="badge green">HEAD + BODY</span>
+          <span className="badge">Active: {effectiveResolution}×{effectiveResolution}</span>
+          <span className="badge green">
+            {pipelineOut?.skinManifest.masterSource.isTrueHDMaster ? '1024 + 2048 HD' : '1024 Only'}
+          </span>
         </div>
         <div className="topbar-actions">
+          {(
+            [
+              ['auto', `Auto (${deviceProfile.recommendedResolution})`],
+              ['performance', '1024 Perf'],
+              ['quality', '2048 HD'],
+            ] as Array<[ResolutionMode, string]>
+          ).map(([mode, label]) => (
+            <button
+              key={mode}
+              className={`btn ${config.resolutionMode === mode ? 'active' : ''}`}
+              disabled={
+                mode === 'quality' &&
+                Boolean(pipelineOut && !pipelineOut.skinManifest.supportedResolutions.includes(2048))
+              }
+              title={
+                mode === 'auto'
+                  ? deviceProfile.rationale
+                  : mode === 'quality' &&
+                      pipelineOut &&
+                      !pipelineOut.skinManifest.supportedResolutions.includes(2048)
+                    ? 'Source texture is < 1536px; 2048 HD unavailable'
+                    : undefined
+              }
+              onClick={() => {
+                setConfig((c) => ({ ...c, resolutionMode: mode }));
+                addLog('info', `Switched resolution mode -> ${label} (zero-flicker VRAM swap)`);
+              }}
+            >
+              {label}
+            </button>
+          ))}
           <button className="btn" onClick={handleLoadProject}>
             Load Project
           </button>
@@ -485,13 +587,14 @@ export const App: React.FC = () => {
               originalTexture={sourceTexture}
               headMesh={pipelineOut?.headMesh ?? null}
               bodyMesh={pipelineOut?.bodyMesh ?? null}
-              headTexture={pipelineOut?.headTexture ?? null}
-              bodyTexture={pipelineOut?.bodyTexture ?? null}
+              headTexture={activeHeadTexture}
+              bodyTexture={activeBodyTexture}
               seamPairs={pipelineOut?.segmentation.seamPairs ?? []}
               neckCutY={config.neckCutY}
               viewMode={viewMode}
               displayMode={displayMode}
               cameraPresetTrigger={camTrigger}
+              onWebGLCapability={setWebglCap}
             />
           </div>
         </main>
@@ -604,8 +707,8 @@ export const App: React.FC = () => {
             bodyMesh={pipelineOut?.bodyMesh ?? null}
             headUV={pipelineOut?.headUV ?? null}
             bodyUV={pipelineOut?.bodyUV ?? null}
-            headTexture={pipelineOut?.headTexture ?? null}
-            bodyTexture={pipelineOut?.bodyTexture ?? null}
+            headTexture={activeHeadTexture}
+            bodyTexture={activeBodyTexture}
             report={pipelineOut?.report ?? null}
           />
         </aside>

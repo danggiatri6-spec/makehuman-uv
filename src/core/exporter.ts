@@ -1,11 +1,20 @@
 import { serializeOBJ } from './objParser';
-import { ConversionReport, MeshData, TextureBuffer, UVLayoutResult } from './types';
+import {
+  ConversionReport,
+  MeshData,
+  SkinManifest,
+  SkinResolution,
+  TextureBuffer,
+  UVLayoutResult,
+} from './types';
 
 export interface ExportBundleInput {
   headMesh: MeshData;
   bodyMesh: MeshData;
   headTexture: TextureBuffer;
   bodyTexture: TextureBuffer;
+  texturesByResolution?: Partial<Record<SkinResolution, { head: TextureBuffer; body: TextureBuffer }>>;
+  skinManifest?: SkinManifest;
   headUV: UVLayoutResult;
   bodyUV: UVLayoutResult;
   report: ConversionReport;
@@ -145,7 +154,7 @@ export function buildExportFiles(input: ExportBundleInput): Record<string, Uint8
   const bodyObj = serializeOBJ(input.bodyMesh, { mtlFile: 'BODY.mtl', defaultMaterial: 'BODY' });
   const reassembled = buildReassembledOBJ(input.headMesh, input.bodyMesh);
 
-  return {
+  const outFiles: Record<string, Uint8Array | string> = {
     'HEAD.png': headPng,
     'BODY.png': bodyPng,
     'HEAD.obj': headObj,
@@ -179,4 +188,18 @@ export function buildExportFiles(input: ExportBundleInput): Record<string, Uint8
     'config.json': JSON.stringify(input.report.config, null, 2),
     'conversion_report.json': JSON.stringify(input.report, null, 2),
   };
+
+  if (input.texturesByResolution) {
+    for (const [resKey, pair] of Object.entries(input.texturesByResolution)) {
+      if (!pair) continue;
+      outFiles[`${resKey}/HEAD.png`] = input.encodePng(pair.head);
+      outFiles[`${resKey}/BODY.png`] = input.encodePng(pair.body);
+    }
+  }
+
+  if (input.skinManifest) {
+    outFiles['skin_manifest.json'] = JSON.stringify(input.skinManifest, null, 2);
+  }
+
+  return outFiles;
 }
