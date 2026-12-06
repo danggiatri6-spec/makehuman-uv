@@ -1,0 +1,9 @@
+node_modules/
+.tmp/
+.cache/
+dist/
+dist-electron/
+release/
+*.log
+out/
+test-output/
