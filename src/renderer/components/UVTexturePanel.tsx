@@ -189,15 +189,19 @@ export const UVTexturePanel: React.FC<UVTexturePanelProps> = ({
             </div>
           </div>
           <div className="stat-box">
-            <div className="stat-label">HEAD UV Cov / Overlaps</div>
+            <div className="stat-label">HEAD UV Area / Box / Empty</div>
             <div className="stat-val">
-              {(report.headUV.canvasCoverage * 100).toFixed(1)}% / {report.headUV.overlapTrianglePairs}
+              {(report.headUV.canvasCoverage * 100).toFixed(1)}% /{' '}
+              {(report.headUV.packingEfficiency * 100).toFixed(1)}% /{' '}
+              {(report.headUV.emptyRatio * 100).toFixed(1)}%
             </div>
           </div>
           <div className="stat-box">
-            <div className="stat-label">BODY UV Cov / Overlaps</div>
+            <div className="stat-label">BODY UV Area / Box / Empty</div>
             <div className="stat-val">
-              {(report.bodyUV.canvasCoverage * 100).toFixed(1)}% / {report.bodyUV.overlapTrianglePairs}
+              {(report.bodyUV.canvasCoverage * 100).toFixed(1)}% /{' '}
+              {(report.bodyUV.packingEfficiency * 100).toFixed(1)}% /{' '}
+              {(report.bodyUV.emptyRatio * 100).toFixed(1)}%
             </div>
           </div>
           <div className="stat-box">

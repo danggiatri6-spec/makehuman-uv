@@ -18,14 +18,23 @@ interface IslandRaw {
   uvArea: number;
 }
 
+interface Rect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
 interface PlacedRect {
   island: IslandRaw;
   x: number;
   y: number;
   w: number;
   h: number;
-  rotated90: boolean;
+  rotationDeg: 0 | 90 | 180 | 270;
 }
+
+type MaxRectsHeuristic = 'bssf' | 'baf' | 'blsf';
 
 function triArea2D(
   u0: number, v0: number,
@@ -37,14 +46,12 @@ function triArea2D(
 
 /**
  * Extract connected UV islands from a mesh's current UVs.
- * Two triangles are connected if they share a UV index (or identical quantized UV).
  */
 export function extractUVIslands(mesh: MeshData): IslandRaw[] {
   const triCount = mesh.triangleCount;
   const triUvs = mesh.triUvs;
   const uvs = mesh.uvs;
 
-  // Map quantized UV key -> list of triangles using it
   const uvToTris = new Map<string, number[]>();
   const cornerKeys: string[] = new Array(triCount * 3);
 
@@ -127,85 +134,201 @@ export function extractUVIslands(mesh: MeshData): IslandRaw[] {
   return islands;
 }
 
+function rectsIntersect(a: Rect, b: Rect): boolean {
+  const eps = 1e-7;
+  return (
+    a.x < b.x + b.w - eps &&
+    a.x + a.w > b.x + eps &&
+    a.y < b.y + b.h - eps &&
+    a.y + a.h > b.y + eps
+  );
+}
+
+function isContainedIn(a: Rect, b: Rect): boolean {
+  const eps = 1e-7;
+  return (
+    a.x >= b.x - eps &&
+    a.y >= b.y - eps &&
+    a.x + a.w <= b.x + b.w + eps &&
+    a.y + a.h <= b.y + b.h + eps
+  );
+}
+
 /**
- * Simple, deterministic Shelf / Next-Fit Decreasing Height (NFDH) packer
- * inside [0, 1]^2 with padding.
+ * MaxRects-2D bin packer supporting 0°, 90°, 180°, 270° rotations.
+ * Maintains a list of maximal free rectangles and splits/prunes them on each placement.
  */
-function tryPackWithScale(
+function tryMaxRectsPack(
   islands: IslandRaw[],
   scale: number,
   marginNorm: number,
-  allowRotation: boolean
+  allowRotation: boolean,
+  heuristic: MaxRectsHeuristic,
+  sortMode: 'area' | 'maxSide'
 ): PlacedRect[] | null {
   const usableMin = marginNorm;
   const usableMax = 1 - marginNorm;
   const usableW = usableMax - usableMin;
   const usableH = usableMax - usableMin;
-
   if (usableW <= 0 || usableH <= 0) return null;
 
-  // Prepare rectangles sorted by height descending
-  const items = islands.map((island) => {
-    let w = island.width * scale;
-    let h = island.height * scale;
-    let rotated90 = false;
-    // Rotate tall or wide islands to keep shelf heights balanced
-    if (allowRotation && w > h * 1.15 && w <= usableH) {
-      const tmp = w;
-      w = h;
-      h = tmp;
-      rotated90 = true;
+  const sorted = [...islands].sort((a, b) => {
+    if (sortMode === 'area') {
+      return b.width * b.height - a.width * a.height;
     }
-    return { island, w, h, rotated90 };
+    return Math.max(b.width, b.height) - Math.max(a.width, a.height);
   });
 
-  items.sort((a, b) => b.h - a.h || b.w - a.w);
-
+  // Free rectangles include the inter-island margin on the right/top of each placed item
+  let freeRects: Rect[] = [{ x: usableMin, y: usableMin, w: usableW + marginNorm, h: usableH + marginNorm }];
   const placed: PlacedRect[] = [];
-  let cursorX = usableMin;
-  let cursorY = usableMin;
-  let shelfHeight = 0;
 
-  for (const item of items) {
-    let { w, h, rotated90 } = item;
+  for (let idx = 0; idx < sorted.length; idx++) {
+    const isl = sorted[idx];
+    const baseW = isl.width * scale;
+    const baseH = isl.height * scale;
 
-    if (w > usableW || h > usableH) {
-      // Try un-rotating or rotating to see if it fits
-      if (allowRotation && h <= usableW && w <= usableH) {
-        const tmp = w;
-        w = h;
-        h = tmp;
-        rotated90 = !rotated90;
-      } else {
-        return null;
+    // Candidate orientations: 0, 180 (same WxH), and 90, 270 (swapped HxW)
+    const orientations: Array<{ w: number; h: number; deg: 0 | 90 | 180 | 270 }> = allowRotation
+      ? [
+          { w: baseW, h: baseH, deg: 0 },
+          { w: baseH, h: baseW, deg: 90 },
+          { w: baseW, h: baseH, deg: 180 },
+          { w: baseH, h: baseW, deg: 270 },
+        ]
+      : [{ w: baseW, h: baseH, deg: 0 }];
+
+    let bestScore1 = Infinity;
+    let bestScore2 = Infinity;
+    let bestRect: Rect | null = null;
+    let bestDeg: 0 | 90 | 180 | 270 = 0;
+
+    for (const ori of orientations) {
+      const reqW = ori.w + marginNorm;
+      const reqH = ori.h + marginNorm;
+
+      for (let f = 0; f < freeRects.length; f++) {
+        const fr = freeRects[f];
+        if (fr.w + 1e-7 < reqW || fr.h + 1e-7 < reqH) continue;
+
+        const leftoverHoriz = Math.abs(fr.w - reqW);
+        const leftoverVert = Math.abs(fr.h - reqH);
+        const shortSide = Math.min(leftoverHoriz, leftoverVert);
+        const longSide = Math.max(leftoverHoriz, leftoverVert);
+        const areaFit = fr.w * fr.h - reqW * reqH;
+
+        let s1: number;
+        let s2: number;
+        if (heuristic === 'bssf') {
+          s1 = shortSide;
+          s2 = longSide;
+        } else if (heuristic === 'baf') {
+          s1 = areaFit;
+          s2 = shortSide;
+        } else {
+          s1 = longSide;
+          s2 = shortSide;
+        }
+
+        // Slight tie-breaker preferring 0° for primary/first island so face stays upright when tied
+        const rotPenalty = idx === 0 && ori.deg !== 0 ? 1e-4 : 0;
+        if (s1 + rotPenalty < bestScore1 - 1e-7 || (Math.abs(s1 - bestScore1) < 1e-7 && s2 < bestScore2)) {
+          bestScore1 = s1 + rotPenalty;
+          bestScore2 = s2;
+          bestRect = { x: fr.x, y: fr.y, w: reqW, h: reqH };
+          bestDeg = ori.deg;
+        }
       }
     }
 
-    if (cursorX + w > usableMax + 1e-7) {
-      // Move to next shelf
-      cursorX = usableMin;
-      cursorY += shelfHeight + marginNorm;
-      shelfHeight = 0;
-    }
+    if (!bestRect) return null;
 
-    if (cursorY + h > usableMax + 1e-7) {
+    const itemW = bestRect.w - marginNorm;
+    const itemH = bestRect.h - marginNorm;
+    if (bestRect.x + itemW > usableMax + 1e-6 || bestRect.y + itemH > usableMax + 1e-6) {
       return null;
     }
 
     placed.push({
-      island: item.island,
-      x: cursorX,
-      y: cursorY,
-      w,
-      h,
-      rotated90,
+      island: isl,
+      x: bestRect.x,
+      y: bestRect.y,
+      w: itemW,
+      h: itemH,
+      rotationDeg: bestDeg,
     });
 
-    cursorX += w + marginNorm;
-    if (h > shelfHeight) shelfHeight = h;
+    // Split all intersecting free rectangles
+    const nextFree: Rect[] = [];
+    for (let f = 0; f < freeRects.length; f++) {
+      const fr = freeRects[f];
+      if (!rectsIntersect(fr, bestRect)) {
+        nextFree.push(fr);
+        continue;
+      }
+
+      // Left split
+      if (bestRect.x > fr.x + 1e-7) {
+        nextFree.push({ x: fr.x, y: fr.y, w: bestRect.x - fr.x, h: fr.h });
+      }
+      // Right split
+      if (bestRect.x + bestRect.w < fr.x + fr.w - 1e-7) {
+        nextFree.push({
+          x: bestRect.x + bestRect.w,
+          y: fr.y,
+          w: fr.x + fr.w - (bestRect.x + bestRect.w),
+          h: fr.h,
+        });
+      }
+      // Bottom split
+      if (bestRect.y > fr.y + 1e-7) {
+        nextFree.push({ x: fr.x, y: fr.y, w: fr.w, h: bestRect.y - fr.y });
+      }
+      // Top split
+      if (bestRect.y + bestRect.h < fr.y + fr.h - 1e-7) {
+        nextFree.push({
+          x: fr.x,
+          y: bestRect.y + bestRect.h,
+          w: fr.w,
+          h: fr.y + fr.h - (bestRect.y + bestRect.h),
+        });
+      }
+    }
+
+    // Prune redundant free rectangles contained within others
+    freeRects = [];
+    for (let i = 0; i < nextFree.length; i++) {
+      let contained = false;
+      for (let j = 0; j < nextFree.length; j++) {
+        if (i !== j && isContainedIn(nextFree[i], nextFree[j])) {
+          contained = true;
+          break;
+        }
+      }
+      if (!contained) freeRects.push(nextFree[i]);
+    }
   }
 
   return placed;
+}
+
+function tryBestMaxRects(
+  islands: IslandRaw[],
+  scale: number,
+  marginNorm: number,
+  allowRotation: boolean
+): PlacedRect[] | null {
+  const configs: Array<[MaxRectsHeuristic, 'area' | 'maxSide']> = [
+    ['bssf', 'area'],
+    ['baf', 'area'],
+    ['blsf', 'maxSide'],
+    ['bssf', 'maxSide'],
+  ];
+  for (const [h, s] of configs) {
+    const res = tryMaxRectsPack(islands, scale, marginNorm, allowRotation, h, s);
+    if (res) return res;
+  }
+  return null;
 }
 
 /**
@@ -257,9 +380,10 @@ function trianglesOverlap2D(
 }
 
 /**
- * Generate a clean, independent [0, 1]^2 UV layout for a segmented mesh (HEAD or BODY).
- * Preserves aspect ratio & relative texel density across all islands of that part,
- * maximizes 1024x1024 canvas utilization, and guarantees zero out-of-bounds or island overlaps.
+ * Generate an independent, MaxRects-packed [0, 1]^2 UV layout for HEAD or BODY.
+ * - Preserves internal geometric proportions (uniform scale per island, zero stretching).
+ * - Uses MaxRects with 0°/90°/180°/270° rotation and binary search for maximum uniform scale.
+ * - Guarantees zero out-of-bounds UVs and zero inter-island overlaps.
  */
 export function generateIndependentUVLayout(
   mesh: MeshData,
@@ -276,12 +400,13 @@ export function generateIndependentUVLayout(
       islands: [],
       canvasCoverage: 0,
       packingEfficiency: 0,
+      emptyRatio: 1,
       outOfBoundsCount: 0,
       overlapTrianglePairs: 0,
     };
   }
 
-  // Binary search for the maximum uniform scale that fits all islands into [margin, 1-margin]^2
+  // Binary search for the maximum uniform scale that packs all islands via MaxRects
   let lo = 0.05;
   let hi = 12.0;
   let bestPlaced: PlacedRect[] | null = null;
@@ -289,7 +414,7 @@ export function generateIndependentUVLayout(
 
   for (let iter = 0; iter < 32; iter++) {
     const mid = (lo + hi) * 0.5;
-    const res = tryPackWithScale(islands, mid, marginNorm, options.allowRotation);
+    const res = tryBestMaxRects(islands, mid, marginNorm, options.allowRotation);
     if (res) {
       bestPlaced = res;
       bestScale = mid;
@@ -300,12 +425,10 @@ export function generateIndependentUVLayout(
   }
 
   if (!bestPlaced) {
-    bestPlaced = tryPackWithScale(islands, lo, marginNorm, false) ?? [];
+    bestPlaced = tryBestMaxRects(islands, lo, marginNorm, false) ?? [];
     bestScale = lo;
   }
 
-  // Build new UV buffer (3 unique UV corners per triangle or deduplicated per island)
-  // Deduplicating per island keeps UV topology clean while never sharing UVs across islands
   const newUvs: number[] = [];
   const newTriUvs = new Uint32Array(mesh.triangleCount * 3);
   const resultIslands: UVIsland[] = [];
@@ -328,16 +451,20 @@ export function generateIndependentUVLayout(
 
           let nu: number;
           let nv: number;
-          if (p.rotated90) {
-            // Rotate 90 deg CCW: (u, v) -> (h - v, u) where w = isl.height * scale, h = isl.width * scale
+          if (p.rotationDeg === 90) {
             nu = p.x + (p.w - localV);
             nv = p.y + localU;
+          } else if (p.rotationDeg === 180) {
+            nu = p.x + (p.w - localU);
+            nv = p.y + (p.h - localV);
+          } else if (p.rotationDeg === 270) {
+            nu = p.x + localV;
+            nv = p.y + (p.h - localU);
           } else {
             nu = p.x + localU;
             nv = p.y + localV;
           }
 
-          // Clamp strictly within [0, 1]
           nu = Math.max(0, Math.min(1, nu));
           nv = Math.max(0, Math.min(1, nv));
 
@@ -370,12 +497,12 @@ export function generateIndependentUVLayout(
       packedMinV: p.y,
       packedMaxU: p.x + p.w,
       packedMaxV: p.y + p.h,
-      rotated90: p.rotated90,
+      rotated90: p.rotationDeg === 90 || p.rotationDeg === 270,
+      rotationDeg: p.rotationDeg,
       uvArea: isl.uvArea * bestScale * bestScale,
     });
   }
 
-  // Validate out-of-bounds
   let outOfBoundsCount = 0;
   for (let i = 0; i < newUvs.length; i++) {
     if (newUvs[i] < -1e-6 || newUvs[i] > 1 + 1e-6) {
@@ -383,7 +510,6 @@ export function generateIndependentUVLayout(
     }
   }
 
-  // Validate inter-island overlap
   let overlapTrianglePairs = 0;
   for (let i = 0; i < resultIslands.length; i++) {
     const a = resultIslands[i];
@@ -397,7 +523,6 @@ export function generateIndependentUVLayout(
       ) {
         continue;
       }
-      // Bounding boxes overlap: check triangles
       for (const ta of a.triIndices) {
         const a0 = newTriUvs[ta * 3], a1 = newTriUvs[ta * 3 + 1], a2 = newTriUvs[ta * 3 + 2];
         for (const tb of b.triIndices) {
@@ -426,14 +551,12 @@ export function generateIndependentUVLayout(
     islands: resultIslands,
     canvasCoverage: totalUVArea,
     packingEfficiency: totalBoxArea,
+    emptyRatio: Math.max(0, 1 - totalUVArea),
     outOfBoundsCount,
     overlapTrianglePairs,
   };
 }
 
-/**
- * Apply a UVLayoutResult onto a MeshData, returning a new MeshData with the packed UVs.
- */
 export function applyUVLayoutToMesh(mesh: MeshData, layout: UVLayoutResult): MeshData {
   return {
     ...mesh,

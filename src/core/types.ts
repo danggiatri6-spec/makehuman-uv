@@ -50,6 +50,7 @@ export interface UVIsland {
   packedMaxU: number;
   packedMaxV: number;
   rotated90: boolean;
+  rotationDeg: 0 | 90 | 180 | 270;
   uvArea: number;
 }
 
@@ -64,6 +65,8 @@ export interface UVLayoutResult {
   canvasCoverage: number;
   /** Fraction of [0,1]^2 canvas covered by island bounding boxes */
   packingEfficiency: number;
+  /** Fraction of [0,1]^2 canvas left empty (1 - canvasCoverage) */
+  emptyRatio: number;
   outOfBoundsCount: number;
   overlapTrianglePairs: number;
 }
@@ -140,6 +143,7 @@ export interface ConversionReport {
     islandCount: number;
     canvasCoverage: number;
     packingEfficiency: number;
+    emptyRatio: number;
     outOfBoundsCount: number;
     overlapTrianglePairs: number;
   };
@@ -147,6 +151,7 @@ export interface ConversionReport {
     islandCount: number;
     canvasCoverage: number;
     packingEfficiency: number;
+    emptyRatio: number;
     outOfBoundsCount: number;
     overlapTrianglePairs: number;
   };

@@ -49,7 +49,8 @@ function createWindow(): void {
         await mainWindow!.webContents.executeJavaScript(`
           (() => {
             const btns = Array.from(document.querySelectorAll('button'));
-            const b = btns.find(el => el.textContent && el.textContent.trim().includes(${JSON.stringify(text)}));
+            const b = btns.find(el => el.textContent && el.textContent.trim() === ${JSON.stringify(text)})
+              || btns.find(el => el.textContent && el.textContent.trim().includes(${JSON.stringify(text)}));
             if (b) b.click();
           })();
         `);
